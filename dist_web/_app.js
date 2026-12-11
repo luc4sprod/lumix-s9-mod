@@ -441,7 +441,7 @@ async function serialPick(){
     var so2 = serialObj();
     if (!so2 || typeof so2.requestPort !== "function")
       throw new Error("No serial port to choose from. Is the camera plugged in, in service mode / serial mode, and is OTG on?");
-    port = await so2.requestPort();
+    port = await (nativeSerialInstalled() ? so2.requestPort() : so2.requestPort({ filters: [{ usbVendorId: USB_VID }] }));
   } else {
     port = ports[0];
   }
@@ -473,7 +473,12 @@ async function serialPick(){
     return port;
   }
   if (port && port.__androidPort){ await port.open({ baudRate: 115200 }); return port; }
-  await port.open({ baudRate: 115200, dataBits: 8, stopBits: 1, parity: "none", flowControl: "none", bufferSize: 4096 });
+  try {
+    await withTimeout(port.open({ baudRate: 115200, dataBits: 8, stopBits: 1, parity: "none", flowControl: "none", bufferSize: 4096 }), 8000, "serial port.open()", null);
+  } catch (e){
+    port = null;
+    throw new Error(((e && e.message) || e) + " | macOS: fully quit LUMIX Tether / Photos / Image Capture / OBS. Linux: check ls -l /dev/ttyACM* and the dialout group. Then unplug, replug and reconnect.");
+  }
   log.ok("Serial port opened @115200 8N1");
   /* 必须显式拉 DTR + RTS：命令行工具（tools/mlconsole.py:104）的 DCB 就是
      fDtrControl = fRtsControl = 1。WebSerial 默认不置这两根线，相机侧可能
@@ -904,44 +909,107 @@ async function usbOpen(){
     e2.cdcDevice = dev;
     throw e2;
   }
-  await dev.open();
-  if (dev.configuration === null) await dev.selectConfiguration(1);
+  await withTimeout(dev.open(), 5000, "device open()", dev);
+  if (dev.configuration === null) await withTimeout(dev.selectConfiguration(1), 3000, "selectConfiguration(1)", dev);
   var found = hasVendorIf(dev);
   if (!found) throw new Error("Device 04DA:2370 has no FF/A0/B0 vendor interface. Make sure the camera is in service mode and not claimed by another program (LUMIX Tether, etc.)");
-  try { await dev.claimInterface(found.num); } catch (e){ /* 已占有时忽略 */ }
-  try { await dev.selectAlternateInterface(found.num, found.alt); } catch (e){}
+  try { await withTimeout(dev.claimInterface(found.num), 3000, "claimInterface(" + found.num + ")", dev); }
+  catch (e){
+    if (e && e.usbTimeout) throw e;
+    throw new Error("Could not claim interface " + found.num + " (" + ((e && e.name) || "error") + ": " + ((e && e.message) || e) + "). " +
+      "macOS: fully quit LUMIX Tether, Image Capture, Photos, OBS. Linux: a kernel driver may own it (check lsusb -t) and you need access to the device " +
+      "(udev rule: SUBSYSTEM==\"usb\", ATTR{idVendor}==\"04da\", MODE=\"0666\"). Then unplug, re-enter service mode and retry.");
+  }
+  try { await dev.selectAlternateInterface(found.num, found.alt); } catch (e){ log.warn("selectAlternateInterface: " + ((e && e.message) || e)); }
   usbDev = dev;
+  usbDiag(dev, found);
   log.ok("WebUSB connected to 04DA:2370 (interface " + found.num + ")");
   return dev;
 }
 
-function usbEp(dev, dir){
-  var ifs = dev.configuration.interfaces, i, j, ep;
-  for (i = 0; i < ifs.length; i++)
+/* Endpoint lookup is scoped to the FF/A0/B0 vendor interface (the original tool
+   uses EP 0x01 / 0x81 on interface 0). The old version returned the first bulk
+   endpoint of ANY interface, which can pick the wrong pipe on macOS/Linux. */
+function usbEpInfo(dev, dir){
+  var v = hasVendorIf(dev), ifs = dev.configuration.interfaces, i, j, k, eps, ep, best = null;
+  for (i = 0; i < ifs.length; i++){
+    if (v && ifs[i].interfaceNumber !== v.num) continue;
     for (j = 0; j < ifs[i].alternates.length; j++){
-      var eps = ifs[i].alternates[j].endpoints;
-      for (var k = 0; k < eps.length; k++){
+      if (v && ifs[i].alternates[j].alternateSetting !== v.alt) continue;
+      eps = ifs[i].alternates[j].endpoints;
+      for (k = 0; k < eps.length; k++){
         ep = eps[k];
-        if (dir === "out" && ep.direction === "out" && ep.type === "bulk") return ep.endpointNumber;
-        if (dir === "in" && ep.direction === "in" && ep.type === "bulk") return ep.endpointNumber;
+        if (ep.type !== "bulk" || ep.direction !== dir) continue;
+        if (ep.endpointNumber === 1) return ep;
+        best = best || ep;
       }
     }
-  return null;
+  }
+  return best;
+}
+function usbEp(dev, dir){ var e = usbEpInfo(dev, dir); return e ? e.endpointNumber : null; }
+
+/* WebUSB transfers have no timeout: a camera that never answers leaves the
+   promise pending forever (the "loading forever" symptom). Same limits as the
+   original Windows tool: control 1500 ms, bulk 2000 ms. On timeout the device is
+   closed, which aborts the pending transfer so the next attempt starts clean. */
+var T_CTRL = 1500, T_BULK = 2000;
+var usbLastPacket = 0;
+function usbSpeedLabel(dev){
+  var e = null; try { e = usbEpInfo(dev, "in"); } catch (x){}
+  var n = e ? e.packetSize : usbLastPacket;
+  if (!n) return "unknown";
+  return n >= 1024 ? "SuperSpeed (USB 3.x)" : "High/Full speed (USB 2.0, bulk packet " + n + ")";
+}
+function usbHangHint(dev){
+  return "The camera did not answer. Check: (1) the link must be USB 3.x SuperSpeed (measured: " +
+    (usbLastPacket ? usbLastPacket + "-byte bulk packets; 1024 = USB 3, 512 = USB 2, which the firmware rejects" : "unknown") +
+    ") - use a USB 3 data cable straight into a USB 3 port, no hub; (2) the camera screen still shows the service-mode message; " +
+    "(3) no other app (LUMIX Tether, Image Capture, Photos, OBS) holds the device. Then unplug, re-enter service mode and retry.";
+}
+function withTimeout(p, ms, label, dev){
+  var t;
+  return Promise.race([p, new Promise(function(_, rej){
+    t = setTimeout(function(){
+      try { if (dev) dev.close().catch(function(){}); } catch (e){}
+      if (dev && dev === usbDev) usbDev = null;
+      var er = new Error("Timeout (" + ms + " ms) at: " + label + ". " + (dev ? usbHangHint(dev) : ""));
+      er.usbTimeout = true; rej(er);
+    }, ms);
+  })]).then(function(v){ clearTimeout(t); return v; }, function(e){ clearTimeout(t); throw e; });
+}
+
+function usbDiag(dev, found){
+  try {
+    var ei = usbEpInfo(dev, "in"), eo = usbEpInfo(dev, "out");
+    usbLastPacket = ei ? ei.packetSize : 0;
+    log.info("USB: vendor interface #" + found.num + " alt " + found.alt + ", EP OUT 0x" + (eo ? (eo.endpointNumber).toString(16) : "?") +
+      " / EP IN 0x" + (ei ? (0x80 | ei.endpointNumber).toString(16) : "?") + ", bulk packet " + usbLastPacket + " bytes -> " + usbSpeedLabel(dev));
+    if (usbLastPacket && usbLastPacket < 1024) log.warn("The link looks like USB 2.0. Service mode needs USB 3.x SuperSpeed; expect a timeout.");
+    var ifs = dev.configuration.interfaces, i, j;
+    for (i = 0; i < ifs.length; i++)
+      for (j = 0; j < ifs[i].alternates.length; j++){
+        var a = ifs[i].alternates[j];
+        log.info("  if#" + ifs[i].interfaceNumber + "/alt" + a.alternateSetting + " class " + a.interfaceClass.toString(16) + "/" + a.interfaceSubclass.toString(16) + "/" + a.interfaceProtocol.toString(16) + (ifs[i].claimed ? " [claimed]" : ""));
+      }
+  } catch (e){}
 }
 
 async function ctrl(dev, wIndex){
-  var res = await dev.controlTransferOut({ requestType: "vendor", recipient: "device",
-    request: 0, value: 0, index: wIndex }, new Uint8Array(0));
+  var res = await withTimeout(dev.controlTransferOut({ requestType: "vendor", recipient: "device",
+    request: 0, value: 0, index: wIndex }, new Uint8Array(0)), T_CTRL, "control OUT wIndex=" + wIndex, dev);
   return res.status;
 }
 async function bulkOut(dev, data){
   var epOut = usbEp(dev, "out");
-  var res = await dev.transferOut(epOut, data);
+  if (epOut === null) throw new Error("No bulk OUT endpoint on the vendor interface");
+  var res = await withTimeout(dev.transferOut(epOut, data), T_BULK, "bulk OUT (" + data.length + " bytes)", dev);
   return res.status;
 }
 async function bulkIn(dev, len){
   var epIn = usbEp(dev, "in");
-  var res = await dev.transferIn(epIn, len);
+  if (epIn === null) throw new Error("No bulk IN endpoint on the vendor interface");
+  var res = await withTimeout(dev.transferIn(epIn, len), T_BULK, "bulk IN (waiting for the camera reply)", dev);
   return new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength);
 }
 
@@ -1171,7 +1239,7 @@ async function usbProbe(){
   var saved10 = u16le(await usbReadCbw(dev, pktConfig(0x10, false)), 0x680);
   var saved11 = u16le(await usbReadCbw(dev, pktConfig(0x11, false)), 0x680);
   var speed = "unknown";
-  try { speed = dev.speed || "unknown"; } catch (e){}
+  try { speed = usbSpeedLabel(dev); } catch (e){}
   return { dev: dev, model: model, modelRaw: Array.prototype.slice.call(p02, 0, 16), live: live, saved10: saved10, saved11: saved11, speed: speed };
 }
 
