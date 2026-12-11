@@ -1176,6 +1176,12 @@ async function usbOpen(){
       "(udev rule: SUBSYSTEM==\"usb\", ATTR{idVendor}==\"04da\", MODE=\"0666\"). Then unplug, re-enter service mode and retry.");
   }
   try { await dev.selectAlternateInterface(found.num, found.alt); } catch (e){ log.warn("selectAlternateInterface: " + ((e && e.message) || e)); }
+  /* Resync both bulk pipes (like libusb_clear_halt). Aborted transfers from an earlier attempt can leave a SuperSpeed endpoint out of step so the camera NAKs the first bulk OUT forever. */
+  try {
+    var _o = usbEp(dev, "out"), _i = usbEp(dev, "in");
+    if (_o !== null) await dev.clearHalt("out", _o);
+    if (_i !== null) await dev.clearHalt("in", _i);
+  } catch (e){ log.warn("clearHalt: " + ((e && e.message) || e)); }
   usbDev = dev;
   usbDiag(dev, found);
   log.ok("WebUSB connected to 04DA:2370 (interface " + found.num + ")");
