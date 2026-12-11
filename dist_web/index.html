@@ -1256,21 +1256,32 @@ function usbDiag(dev, found){
   } catch (e){}
 }
 
+/* WebUSB does NOT throw when the device STALLs: it resolves with status "stall". The original WinUSB tool raises
+   on any failed control/bulk transfer, so we do the same instead of carrying on and hanging at the next step. */
+function usbOk(res, label){
+  if (res.status !== "ok")
+    throw new Error(label + " was refused by the camera (status: " + res.status + "). This is a protocol-level refusal, not a cable/speed problem: " +
+      "the camera is not in the service-mode state this tool needs. Power it off completely (remove the battery), re-enter service mode, then retry once.");
+}
 async function ctrl(dev, wIndex){
   var res = await withTimeout(dev.controlTransferOut({ requestType: "vendor", recipient: "device",
     request: 0, value: 0, index: wIndex }, new Uint8Array(0)), T_CTRL, "control OUT wIndex=" + wIndex, dev);
+  usbOk(res, "Vendor control request (wIndex=" + wIndex + ")");
   return res.status;
 }
 async function bulkOut(dev, data){
   var epOut = usbEp(dev, "out");
   if (epOut === null) throw new Error("No bulk OUT endpoint on the vendor interface");
   var res = await withTimeout(dev.transferOut(epOut, data), T_BULK, "bulk OUT (" + data.length + " bytes)", dev);
+  usbOk(res, "Bulk OUT (" + data.length + " bytes)");
+  if (res.bytesWritten !== data.length) throw new Error("Short bulk write: " + res.bytesWritten + " of " + data.length + " bytes");
   return res.status;
 }
 async function bulkIn(dev, len){
   var epIn = usbEp(dev, "in");
   if (epIn === null) throw new Error("No bulk IN endpoint on the vendor interface");
   var res = await withTimeout(dev.transferIn(epIn, len), T_BULK, "bulk IN (waiting for the camera reply)", dev);
+  usbOk(res, "Bulk IN");
   return new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength);
 }
 
